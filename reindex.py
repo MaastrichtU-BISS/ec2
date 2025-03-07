@@ -10,6 +10,7 @@ from dotenv import load_dotenv
 from concurrent.futures import ThreadPoolExecutor, as_completed
 import sqlite3
 from pathlib import Path
+import traceback
 
 # Load environment variables
 load_dotenv()
@@ -198,7 +199,9 @@ def get_total_count():
             'Select': 'COUNT',
             'Segment': segment,
             'TotalSegments': 10,
-            'ReturnConsumedCapacity': 'TOTAL'
+            'ReturnConsumedCapacity': 'TOTAL',
+            'FilterExpression': 'ItemType = :data_type',
+            'ExpressionAttributeValues': {':data_type': 'DATA'}
         }
         
         while True:
@@ -417,14 +420,16 @@ def bulk_index_documents():
                     'ReturnConsumedCapacity': 'TOTAL',
                     'Segment': thread_id,
                     'TotalSegments': MAX_WORKERS,
-                    'Limit': BATCH_SIZE
+                    'Limit': BATCH_SIZE,
+                    'FilterExpression': 'ItemType = :data_type',
+                    'ExpressionAttributeValues': {':data_type': 'DATA'}
                 }
                 futures.append(executor.submit(process_segment, scan_kwargs))
             
             # Process results as they complete
             for future in as_completed(futures):
                 try:
-                    success_count, failed_docs = future.result()
+                    success_count, failed_docs, seen_eclis = future.result()
                     processed += success_count
                     
                     for doc in failed_docs:
@@ -599,6 +604,58 @@ def check_cluster_specs():
     except Exception as e:
         logger.error(f"Failed to get cluster specs: {str(e)}")
         return None
+
+def process_segment(scan_kwargs):
+    processed = 0
+    failed_docs = []
+    batch = []
+    seen_eclis = set()  # Track unique ECLIs in this segment
+    
+    try:
+        while True:  # Continue until all items in segment are processed
+            scan_response = table.scan(**scan_kwargs)
+            if not scan_response.get('Items'):
+                logger.error(f"Scan response returned no items for segment {scan_kwargs['Segment']}")
+                break
+
+            for item in scan_response.get('Items', []):
+                ecli = item.get('ecli')
+                if ecli in seen_eclis:
+                    logger.warning(f"Duplicate ECLI {ecli} found in segment {scan_kwargs['Segment']}")
+                else:
+                    seen_eclis.add(ecli)
+                
+                batch.append(item)
+                
+                if len(batch) >= BATCH_SIZE:
+                    success_count, failed_count, failed = process_batch(batch)
+                    processed += success_count
+                    failed_docs.extend(failed)
+                    batch = []
+                    
+                    # Log progress
+                    logger.info(f"Segment {scan_kwargs['Segment']} progress: {processed:,d} documents processed")
+
+            # Process any remaining items in the batch
+            if batch:
+                success_count, failed_count, failed = process_batch(batch)
+                processed += success_count
+                failed_docs.extend(failed)
+                batch = []
+
+            # Check if there are more items to scan
+            if 'LastEvaluatedKey' not in scan_response:
+                break
+            scan_kwargs['ExclusiveStartKey'] = scan_response['LastEvaluatedKey']
+        
+        logger.info(f"Segment {scan_kwargs['Segment']} processed {processed:,d} documents, saw {len(seen_eclis):,d} unique ECLIs")
+    
+    except Exception as e:
+        logger.error(f"Error processing segment: {str(e)}")
+        logger.error(traceback.format_exc())
+        input("\nPress Enter to continue after segment processing failure...")
+    
+    return processed, failed_docs, len(seen_eclis)
 
 if __name__ == "__main__":
     logger.info("Starting reindexing script")
