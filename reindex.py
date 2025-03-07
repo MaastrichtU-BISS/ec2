@@ -126,16 +126,25 @@ def process_document(item: Dict[str, Any]) -> Dict[str, Any]:
                 if dynamo_field in ['date_decision', 'date_publication']:
                     doc[es_field] = format_date(item[dynamo_field])
                 elif dynamo_field in ['domain', 'domains']:
-                    domains = doc.get('domains', [])
-                    if isinstance(item[dynamo_field], list):
-                        domains.extend(item[dynamo_field])
+                    # Initialize domains as a list if it doesn't exist
+                    if 'domains' not in doc:
+                        doc['domains'] = []
+                    
+                    # Handle the value based on its type
+                    value = item[dynamo_field]
+                    if isinstance(value, list):
+                        doc['domains'].extend(value)
+                    elif isinstance(value, set):
+                        doc['domains'].extend(list(value))
                     else:
-                        domains.append(item[dynamo_field])
-                    doc['domains'] = list(set(domains))
+                        doc['domains'].append(value)
+                    
+                    # Remove duplicates while preserving order
+                    doc['domains'] = list(dict.fromkeys(doc['domains']))
                 else:
                     doc[es_field] = item[dynamo_field]
             except Exception as e:
-                logger.error(f"Error processing field {dynamo_field}: {e}")
+                logger.error(f"Error processing field {dynamo_field} with value {str(item[dynamo_field])[:100]}: {e}")
 
     return doc
 
@@ -229,32 +238,31 @@ def bulk_index_documents():
     logger.info("Starting bulk indexing process")
     create_index()
     
-    # Get total count first
-    total_documents = get_total_count()
+    # Ask if user wants to skip counting
+    skip_count = input("\nDo you want to skip initial document count? (yes/no): ").lower() in ['y', 'yes']
+    
+    if skip_count:
+        logger.info("Skipping initial document count")
+        total_documents = "unknown"
+    else:
+        logger.info("Counting total documents...")
+        total_documents = get_total_count()
     
     # Show configuration and request confirmation
     print("\nScan Results:")
-    print(f"Found {total_documents:,} total documents in DynamoDB")
+    print(f"Found {total_documents} total documents in DynamoDB")
     print("\nConfiguration:")
     print(f"Elasticsearch Host: {ES_HOST.split('://')[0]}://*****")  # Only show protocol
     print(f"DynamoDB Table: {mask_sensitive_value(DYNAMO_TABLE)}")
     print(f"AWS Region: {mask_sensitive_value(os.getenv('AWS_REGION'))}")
     print(f"Index Name: {mask_sensitive_value(INDEX_NAME)}")
-    print(f"Batch Size: {BATCH_SIZE}")  # This is not sensitive
-    
-    # Don't log these sensitive values:
-    # - ES_API_KEY
-    # - AWS_ACCESS_KEY
-    # - AWS_SECRET_KEY
-    # - DYNAMO_TABLE (full name)
-    # - AWS_REGION
-    # - INDEX_NAME
+    print(f"Batch Size: {BATCH_SIZE}")
     
     confirmation = input("\nDo you want to proceed with indexing these documents? (yes/no): ")
     if confirmation.lower() not in ['yes', 'y']:
         logger.info("Indexing cancelled by user")
         return
-        
+    
     processed = 0
     failed = 0
     
