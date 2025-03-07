@@ -7,7 +7,9 @@ from typing import Dict, Any
 import logging
 import os
 from dotenv import load_dotenv
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, as_completed
+import sqlite3
+from pathlib import Path
 
 # Load environment variables
 load_dotenv()
@@ -41,7 +43,8 @@ AWS_ACCESS_KEY_ID = os.getenv('AWS_ACCESS_KEY_ID')
 AWS_SECRET_ACCESS_KEY = os.getenv('AWS_SECRET_ACCESS_KEY')
 AWS_REGION = os.getenv('AWS_REGION')
 INDEX_NAME = "caselawexplorer_rechtspraak"
-BATCH_SIZE = 100
+BATCH_SIZE = 5000
+MAX_WORKERS = 8
 DYNAMO_TABLE = os.getenv('DYNAMO_TABLE')
 DYNAMO_ENDPOINT = os.getenv('DYNAMO_ENDPOINT')
 
@@ -101,7 +104,7 @@ def process_document(item: Dict[str, Any]) -> Dict[str, Any]:
         'date_decision': 'date_decision',
         'date_publication': 'date_publication',
         'document_type': 'document_type',
-        'domain': 'domains',  # Note: handling both domain and domains
+        'domain': 'domains',
         'domains': 'domains',
         'ecli_opinion': 'ecli_opinion',
         'full_text': 'full_text',
@@ -123,18 +126,22 @@ def process_document(item: Dict[str, Any]) -> Dict[str, Any]:
     for dynamo_field, es_field in field_mappings.items():
         if dynamo_field in item:
             try:
+                value = item[dynamo_field]
+                
+                # Convert sets to lists for JSON serialization
+                if isinstance(value, set):
+                    value = list(value)
+                
+                # Handle special cases
                 if dynamo_field in ['date_decision', 'date_publication']:
-                    doc[es_field] = format_date(item[dynamo_field])
+                    doc[es_field] = format_date(value)
                 elif dynamo_field in ['domain', 'domains']:
                     # Initialize domains as a list if it doesn't exist
                     if 'domains' not in doc:
                         doc['domains'] = []
                     
-                    # Handle the value based on its type
-                    value = item[dynamo_field]
-                    if isinstance(value, list):
-                        doc['domains'].extend(value)
-                    elif isinstance(value, set):
+                    # Handle different value types
+                    if isinstance(value, (list, set)):
                         doc['domains'].extend(list(value))
                     else:
                         doc['domains'].append(value)
@@ -142,9 +149,11 @@ def process_document(item: Dict[str, Any]) -> Dict[str, Any]:
                     # Remove duplicates while preserving order
                     doc['domains'] = list(dict.fromkeys(doc['domains']))
                 else:
-                    doc[es_field] = item[dynamo_field]
+                    doc[es_field] = value
+                    
             except Exception as e:
-                logger.error(f"Error processing field {dynamo_field} with value {str(item[dynamo_field])[:100]}: {e}")
+                logger.error(f"Error processing field {dynamo_field}: {str(e)}")
+                continue
 
     return doc
 
@@ -233,10 +242,133 @@ def mask_sensitive_value(value: str) -> str:
         return "not set"
     return f"{value[:4]}...{value[-4:]}" if len(value) > 8 else "****"
 
+def verify_index_count():
+    """Verify the actual number of documents in the index"""
+    try:
+        response = requests.get(
+            f"{ES_HOST}/{INDEX_NAME}/_count",
+            headers=ES_HEADERS
+        )
+        response.raise_for_status()
+        return response.json()['count']
+    except Exception as e:
+        logger.error(f"Error verifying index count: {mask_sensitive_value(str(e))}")
+        return None
+
+def setup_failed_docs_db():
+    """Setup SQLite database to track failed documents"""
+    try:
+        # Create a 'failed_docs' directory if it doesn't exist
+        Path('failed_docs').mkdir(exist_ok=True)
+        
+        db_name = f"failed_docs/failed_{datetime.now().strftime('%Y%m%d_%H%M%S')}.db"
+        conn = sqlite3.connect(db_name)
+        
+        # Enable foreign keys and better error handling
+        conn.execute("PRAGMA foreign_keys = ON")
+        conn.execute("PRAGMA journal_mode = WAL")
+        
+        c = conn.cursor()
+        c.execute('''CREATE TABLE IF NOT EXISTS failed_documents
+                     (id INTEGER PRIMARY KEY AUTOINCREMENT,
+                      ecli TEXT,
+                      error_message TEXT,
+                      timestamp DATETIME DEFAULT CURRENT_TIMESTAMP,
+                      document_data TEXT)''')
+        conn.commit()
+        logger.info(f"Created failed documents database: {db_name}")
+        return conn
+    except Exception as e:
+        logger.error(f"Failed to setup database: {str(e)}")
+        return None
+
+def save_failed_document(conn, ecli, error_message, document_data):
+    """Save failed document to SQLite database"""
+    if conn is None:
+        logger.error("No database connection available")
+        return
+        
+    try:
+        c = conn.cursor()
+        c.execute('''INSERT INTO failed_documents (ecli, error_message, document_data)
+                     VALUES (?, ?, ?)''',
+                  (str(ecli), str(error_message), json.dumps(document_data)))
+        conn.commit()
+    except sqlite3.Error as e:
+        logger.error(f"SQLite error saving document {ecli}: {str(e)}")
+    except Exception as e:
+        logger.error(f"Unexpected error saving document {ecli}: {str(e)}")
+
+def process_batch(items):
+    """Process and index a batch of items"""
+    batch = []
+    batch_size = len(items)
+    failed_docs = []  # Store failed documents in memory
+    
+    for item in items:
+        try:
+            doc = process_document(item)
+            batch.extend([
+                json.dumps({"index": {"_index": INDEX_NAME, "_id": doc['ecli']}}),
+                json.dumps(doc)
+            ])
+        except Exception as e:
+            failed_docs.append({
+                'ecli': item.get('ecli', 'NO_ECLI'),
+                'error': str(e),
+                'document': item
+            })
+            continue
+    
+    if not batch:
+        logger.warning("No valid documents in batch to index")
+        return 0, batch_size, failed_docs
+    
+    try:
+        bulk_data = '\n'.join(batch) + '\n'
+        response = requests.post(
+            f"{ES_HOST}/_bulk",
+            data=bulk_data,
+            headers=ES_HEADERS
+        )
+        response.raise_for_status()
+        
+        result = response.json()
+        success_count = 0
+        
+        if result.get('errors', False):
+            for i, item in enumerate(result['items']):
+                if item['index'].get('error'):
+                    # Get the original document that failed
+                    original_doc = json.loads(batch[i*2 + 1])
+                    failed_docs.append({
+                        'ecli': original_doc.get('ecli', 'NO_ECLI'),
+                        'error': str(item['index'].get('error')),
+                        'document': original_doc
+                    })
+                else:
+                    success_count += 1
+        else:
+            success_count = len(batch) // 2
+        
+        actual_count = verify_index_count()
+        logger.info(f"Batch results - Successfully indexed: {success_count}, "
+                   f"Failed: {len(failed_docs)}, Batch size: {batch_size}, "
+                   f"Total documents in index: {actual_count}")
+        
+        return success_count, len(failed_docs), failed_docs
+        
+    except Exception as e:
+        logger.error(f"Error indexing batch: {str(e)}")
+        return 0, batch_size, failed_docs
+
 def bulk_index_documents():
     """Index documents in batches"""
     logger.info("Starting bulk indexing process")
     create_index()
+    
+    logger.info("\nChecking cluster specifications...")
+    check_cluster_specs()
     
     # Ask if user wants to skip counting
     skip_count = input("\nDo you want to skip initial document count? (yes/no): ").lower() in ['y', 'yes']
@@ -252,89 +384,79 @@ def bulk_index_documents():
     print("\nScan Results:")
     print(f"Found {total_documents} total documents in DynamoDB")
     print("\nConfiguration:")
-    print(f"Elasticsearch Host: {ES_HOST.split('://')[0]}://*****")  # Only show protocol
+    print(f"Elasticsearch Host: {ES_HOST.split('://')[0]}://*****")
     print(f"DynamoDB Table: {mask_sensitive_value(DYNAMO_TABLE)}")
     print(f"AWS Region: {mask_sensitive_value(os.getenv('AWS_REGION'))}")
     print(f"Index Name: {mask_sensitive_value(INDEX_NAME)}")
     print(f"Batch Size: {BATCH_SIZE}")
+    print(f"Worker Threads: {MAX_WORKERS}")
     
     confirmation = input("\nDo you want to proceed with indexing these documents? (yes/no): ")
     if confirmation.lower() not in ['yes', 'y']:
         logger.info("Indexing cancelled by user")
         return
     
+    optimize_index_for_ingestion()
+    
+    # Create failed_docs directory if it doesn't exist
+    Path('failed_docs').mkdir(exist_ok=True)
+    failed_docs_file = f"failed_docs/failed_docs_{datetime.now().strftime('%Y%m%d_%H%M%S')}.jsonl"
+    
     processed = 0
     failed = 0
+    start_time = time.time()
     
-    def process_batch(items):
-        nonlocal processed, failed
-        batch = []
-        for item in items:
-            doc = process_document(item)
-            batch.extend([
-                json.dumps({"index": {"_index": INDEX_NAME, "_id": doc['ecli']}}),
-                json.dumps(doc)
-            ])
-        
-        try:
-            bulk_data = '\n'.join(batch) + '\n'
-            bulk_headers = {
-                'Content-Type': 'application/x-ndjson',
-                'Authorization': f'ApiKey {ES_API_KEY}'
-            }
-            response = requests.post(
-                f"{ES_HOST}/_bulk",
-                data=bulk_data,
-                headers=bulk_headers
-            )
-            response.raise_for_status()
-            
-            result = response.json()
-            if result.get('errors', False):
-                for item in result['items']:
-                    if item['index'].get('error'):
-                        failed += 1
-                        logger.error(f"Indexing error: {item['index']['error']}")
-            
-            processed += len(items)
-            logger.info(f"Successfully indexed batch. Processed: {processed}, Failed: {failed}")
-            
-        except Exception as e:
-            logger.error(f"Error indexing batch: {e}")
-            failed += len(items)
-    
-    # Process items with ThreadPoolExecutor
     try:
-        scan_kwargs = {
-            'TableName': DYNAMO_TABLE,
-            'ReturnConsumedCapacity': 'TOTAL'
-        }
-        
-        with ThreadPoolExecutor(max_workers=3) as executor:
-            while True:
-                # Check metrics every N batches
-                if processed % (BATCH_SIZE * 10) == 0:
-                    check_cluster_health()
-                    get_nodes_stats()
-                
-                response = table.scan(**scan_kwargs)
-                items = response.get('Items', [])
-                
-                # Process items in chunks
-                for i in range(0, len(items), BATCH_SIZE):
-                    chunk = items[i:i + BATCH_SIZE]
-                    executor.submit(process_batch, chunk)
-                    time.sleep(0.1)  # Rate limiting
-                
-                if 'LastEvaluatedKey' not in response:
-                    break
-                scan_kwargs['ExclusiveStartKey'] = response['LastEvaluatedKey']
-        
-        logger.info(f"Indexing complete. Total documents processed: {processed}, Failed: {failed}")
-    
+        with open(failed_docs_file, 'a') as f, ThreadPoolExecutor(max_workers=MAX_WORKERS) as executor:
+            futures = []
+            
+            # Submit parallel scan tasks
+            for thread_id in range(MAX_WORKERS):
+                scan_kwargs = {
+                    'TableName': DYNAMO_TABLE,
+                    'ReturnConsumedCapacity': 'TOTAL',
+                    'Segment': thread_id,
+                    'TotalSegments': MAX_WORKERS,
+                    'Limit': BATCH_SIZE
+                }
+                futures.append(executor.submit(process_segment, scan_kwargs))
+            
+            # Process results as they complete
+            for future in as_completed(futures):
+                try:
+                    success_count, failed_docs = future.result()
+                    processed += success_count
+                    
+                    for doc in failed_docs:
+                        f.write(json.dumps(doc) + '\n')
+                        failed += 1
+                    
+                    elapsed_time = time.time() - start_time
+                    rate = processed / elapsed_time if elapsed_time > 0 else 0
+                    
+                    logger.info(f"Progress - Processed: {processed:,d}, Failed: {failed:,d}")
+                    logger.info(f"Processing rate: {rate:.2f} docs/second")
+                    logger.info(f"Elapsed time: {elapsed_time/3600:.2f} hours")
+                    
+                    if processed % (BATCH_SIZE * 10) == 0:
+                        check_cluster_health()
+                        actual_count = verify_index_count()
+                        logger.info(f"Documents in index: {actual_count:,d}")
+                        
+                except Exception as e:
+                    logger.error(f"Worker thread failed: {str(e)}")
+                    
     except Exception as e:
-        logger.error(f"Fatal error during indexing: {e}")
+        logger.error(f"Bulk indexing failed: {str(e)}")
         raise
+    finally:
+        restore_index_settings()
+        final_count = verify_index_count()
+        logger.info(f"\nIndexing complete:")
+        logger.info(f"Total processed: {processed:,d}")
+        logger.info(f"Failed: {failed:,d}")
+        logger.info(f"Documents in index: {final_count:,d}")
+        logger.info(f"Total runtime: {(time.time() - start_time)/3600:.2f} hours")
 
 # Add this function to check cluster health
 def check_cluster_health():
@@ -365,6 +487,117 @@ def get_nodes_stats():
         return stats
     except Exception as e:
         logger.error(f"Failed to get nodes stats: {mask_sensitive_value(str(e))}")
+        return None
+
+def optimize_index_for_ingestion():
+    """Configure index for optimal bulk ingestion"""
+    logger.info("Optimizing index settings for bulk ingestion")
+    try:
+        settings = {
+            "index": {
+                "refresh_interval": "120s",
+                "number_of_replicas": 0,
+                "translog.durability": "async",
+                "translog.sync_interval": "120s",
+                "translog.flush_threshold_size": "512MB",
+                "unassigned.node_left.delayed_timeout": "0",
+                "max_result_window": "10000"
+            }
+        }
+        
+        # First, update basic settings
+        response = requests.put(
+            f"{ES_HOST}/{INDEX_NAME}/_settings",
+            json=settings,
+            headers=ES_HEADERS
+        )
+        response.raise_for_status()
+        
+        # Then, update cluster settings temporarily
+        cluster_settings = {
+            "persistent": {
+                "indices.recovery.max_bytes_per_sec": "1gb",
+                "cluster.routing.allocation.node_concurrent_recoveries": 8,
+                "cluster.routing.allocation.cluster_concurrent_rebalance": 8
+            }
+        }
+        response = requests.put(
+            f"{ES_HOST}/_cluster/settings",
+            json=cluster_settings,
+            headers=ES_HEADERS
+        )
+        response.raise_for_status()
+        logger.info("Successfully optimized index and cluster settings")
+    except Exception as e:
+        logger.error(f"Failed to optimize index: {str(e)}")
+
+def restore_index_settings():
+    """Restore index settings to normal operation values"""
+    logger.info("Restoring index settings to normal values")
+    try:
+        settings = {
+            "index": {
+                "refresh_interval": "1s",
+                "number_of_replicas": 1,
+                "translog.durability": "request",
+                "translog.sync_interval": "5s",
+                "translog.flush_threshold_size": "256mb"
+            }
+        }
+        
+        response = requests.put(
+            f"{ES_HOST}/{INDEX_NAME}/_settings",
+            json=settings,
+            headers=ES_HEADERS
+        )
+        response.raise_for_status()
+        logger.info("Successfully restored index settings")
+    except Exception as e:
+        logger.error(f"Failed to restore index settings: {str(e)}")
+
+# Add this function to reindex.py
+def check_cluster_specs():
+    """Check Elasticsearch cluster specifications"""
+    try:
+        # Get node stats
+        response = requests.get(
+            f"{ES_HOST}/_nodes/stats/os,process,jvm,fs",
+            headers=ES_HEADERS
+        )
+        response.raise_for_status()
+        stats = response.json()
+        
+        for node_id, node in stats['nodes'].items():
+            logger.info(f"\nNode {mask_sensitive_value(node_id)} specs:")
+            
+            # CPU info (if available)
+            if 'os' in node and 'cpu' in node['os']:
+                logger.info(f"CPU percent: {node['os']['cpu'].get('percent', 'N/A')}%")
+            
+            # Memory info
+            if 'os' in node and 'mem' in node['os']:
+                mem = node['os']['mem']
+                free_mem_gb = mem.get('free_in_bytes', 0) / (1024**3)
+                total_mem_gb = mem.get('total_in_bytes', 0) / (1024**3)
+                logger.info(f"Memory: {free_mem_gb:.2f}GB free of {total_mem_gb:.2f}GB total")
+            
+            # JVM info
+            if 'jvm' in node and 'mem' in node['jvm']:
+                heap = node['jvm']['mem']
+                heap_used_gb = heap.get('heap_used_in_bytes', 0) / (1024**3)
+                heap_max_gb = heap.get('heap_max_in_bytes', 0) / (1024**3)
+                logger.info(f"JVM Heap: {heap_used_gb:.2f}GB used of {heap_max_gb:.2f}GB max")
+            
+            # Disk info
+            if 'fs' in node and 'total' in node['fs']:
+                fs = node['fs']['total']
+                free_disk_gb = fs.get('free_in_bytes', 0) / (1024**3)
+                total_disk_gb = fs.get('total_in_bytes', 0) / (1024**3)
+                logger.info(f"Disk: {free_disk_gb:.2f}GB free of {total_disk_gb:.2f}GB total")
+        
+        return stats
+    except Exception as e:
+        logger.error(f"Failed to get cluster specs: {str(e)}")
         return None
 
 if __name__ == "__main__":

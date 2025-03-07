@@ -1,3 +1,5 @@
 .env
 elasticsearchec2.pem
 logs/
+failed_docs/
+failed_docs_*.jsonl
