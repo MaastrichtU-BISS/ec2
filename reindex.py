@@ -102,6 +102,7 @@ def process_document(item: Dict[str, Any]) -> Dict[str, Any]:
         'alternative_publications': 'alternative_publications',
         'case_number': 'case_number',
         'cites': 'cites',
+        'cited_by': 'cited_by',
         'date_decision': 'date_decision',
         'date_publication': 'date_publication',
         'document_type': 'document_type',
